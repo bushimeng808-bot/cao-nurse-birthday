@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
 <meta name="color-scheme" content="light dark" />
 <link rel="icon" href="data:," />
 <title>生日快乐，曹护士长</title>
@@ -31,6 +31,10 @@
     }
   }
   *{box-sizing:border-box}
+  /* 连点不触发双击放大（爱心游戏、蜡烛、卡片都适用） */
+  html,body{touch-action:manipulation; -webkit-text-size-adjust:100%}
+  button{touch-action:manipulation; -webkit-tap-highlight-color:transparent;
+    -webkit-touch-callout:none; user-select:none; -webkit-user-select:none}
   html{scroll-behavior:smooth; overflow-x:clip}
   body{overflow-x:clip}
   body{
@@ -283,6 +287,7 @@
         <button class="btn primary" id="blowBtn" type="button" hidden>许个愿，吹灭它</button>
         <button class="btn" id="relightBtn" type="button" hidden>再点一次蜡烛</button>
       </div>
+      <p class="cake-hint" id="musicHint" aria-live="polite" hidden>♪ 生日歌播放中…听不到的话，把手机音量调大一点哦</p>
       <p class="wish-msg" id="wishMsg" aria-live="polite"></p>
     </div>
   </section>
@@ -561,9 +566,12 @@
     document.querySelector(".hero").scrollIntoView({behavior:reduced?"auto":"smooth"});
   });
 
-  /* ---------- birthday song (synthesized) ---------- */
+  /* ---------- birthday song ----------
+     生成一段 WAV 音频用 <audio> 播放：微信内置浏览器和 iOS 上
+     WebAudio 经常被静音/拦截，媒体通道播放最稳。 */
   var musicBtn=document.getElementById("musicBtn");
-  var audioCtx=null, musicTimer=null, playing=false;
+  var musicHint=document.getElementById("musicHint");
+  var songAudio=null, playing=false;
   var D4=293.66,E4=329.63,FS4=369.99,G4=392.00,A4=440.00,B4=493.88,C5=523.25,D5=587.33;
   var SONG=[
     [D4,.75],[D4,.25],[E4,1],[D4,1],[G4,1],[FS4,2],
@@ -571,42 +579,80 @@
     [D4,.75],[D4,.25],[D5,1],[B4,1],[G4,1],[FS4,1],[E4,2],
     [C5,.75],[C5,.25],[B4,1],[G4,1],[A4,1],[G4,2.5]
   ];
-  function playNote(freq,when,dur){
-    var o=audioCtx.createOscillator(), g=audioCtx.createGain();
-    o.type="triangle"; o.frequency.value=freq;
-    var o2=audioCtx.createOscillator(), g2=audioCtx.createGain();
-    o2.type="sine"; o2.frequency.value=freq*2;
-    g.gain.setValueAtTime(0,when);
-    g.gain.linearRampToValueAtTime(.24,when+.03);
-    g.gain.exponentialRampToValueAtTime(.001,when+dur);
-    g2.gain.setValueAtTime(0,when);
-    g2.gain.linearRampToValueAtTime(.05,when+.03);
-    g2.gain.exponentialRampToValueAtTime(.001,when+dur*.7);
-    o.connect(g).connect(audioCtx.destination);
-    o2.connect(g2).connect(audioCtx.destination);
-    o.start(when); o.stop(when+dur+.05);
-    o2.start(when); o2.stop(when+dur+.05);
+  function buildSongUrl(){
+    var rate=22050, beat=.42, totalBeats=0, i, j;
+    for(i=0;i<SONG.length;i++) totalBeats+=SONG[i][1];
+    var total=Math.ceil((totalBeats*beat+.5)*rate);
+    var mix=new Float32Array(total);
+    var cursor=0;
+    for(i=0;i<SONG.length;i++){
+      var freq=SONG[i][0], dur=SONG[i][1]*beat;
+      var len=Math.floor(dur*rate);
+      for(j=0;j<len;j++){
+        var t=j/rate;
+        var env=Math.min(1,t/.02)*Math.exp(-1.15*t);
+        var v=.62*Math.sin(2*Math.PI*freq*t)
+             +.22*Math.sin(4*Math.PI*freq*t)
+             +.08*Math.sin(6*Math.PI*freq*t)
+             +.16*Math.sin(Math.PI*freq*t);
+        mix[cursor+j]+=v*env;
+      }
+      cursor+=len;
+    }
+    var buf=new ArrayBuffer(44+total*2), dv=new DataView(buf);
+    function wstr(off,s){ for(var k=0;k<s.length;k++) dv.setUint8(off+k,s.charCodeAt(k)); }
+    wstr(0,"RIFF"); dv.setUint32(4,36+total*2,true); wstr(8,"WAVE");
+    wstr(12,"fmt "); dv.setUint32(16,16,true); dv.setUint16(20,1,true);
+    dv.setUint16(22,1,true); dv.setUint32(24,rate,true);
+    dv.setUint32(28,rate*2,true); dv.setUint16(32,2,true); dv.setUint16(34,16,true);
+    wstr(36,"data"); dv.setUint32(40,total*2,true);
+    for(i=0;i<total;i++){
+      var s=Math.max(-1,Math.min(1,mix[i]));
+      dv.setInt16(44+i*2, s<0 ? s*32768 : s*32767, true);
+    }
+    return URL.createObjectURL(new Blob([buf],{type:"audio/wav"}));
+  }
+  function prepareSong(){
+    if(songAudio) return;
+    try{
+      songAudio=new Audio(buildSongUrl());
+      songAudio.preload="auto"; songAudio.volume=1;
+      songAudio.addEventListener("ended",stopMusic);
+    }catch(e){ songAudio=null; }
   }
   function stopMusic(){
     playing=false;
-    if(musicTimer){clearTimeout(musicTimer); musicTimer=null;}
-    if(audioCtx){ audioCtx.close(); audioCtx=null; }
+    if(songAudio){ try{songAudio.pause(); songAudio.currentTime=0;}catch(e){} }
     musicBtn.textContent="♪ 播放生日歌";
+    musicHint.hidden=true;
   }
   musicBtn.addEventListener("click",function(){
     if(playing){ stopMusic(); return; }
-    var AC=window.AudioContext||window.webkitAudioContext;
-    if(!AC){ musicBtn.textContent="这台设备放不了音乐"; return; }
-    audioCtx=new AC();
-    if(audioCtx.state==="suspended") audioCtx.resume();
-    playing=true; musicBtn.textContent="■ 停下音乐";
-    var beat=.42, t=audioCtx.currentTime+.08, total=0;
-    SONG.forEach(function(n){
-      playNote(n[0], t, n[1]*beat*.96);
-      t+=n[1]*beat; total+=n[1]*beat;
-    });
-    musicTimer=setTimeout(stopMusic,(total+.6)*1000);
+    prepareSong();
+    if(!songAudio){
+      musicHint.textContent="这台设备放不了音乐，媳妇儿我唱给你听。";
+      musicHint.hidden=false; return;
+    }
+    try{ songAudio.currentTime=0; }catch(e){}
+    var p=songAudio.play();
+    playing=true;
+    musicBtn.textContent="■ 停下音乐";
+    musicHint.textContent="♪ 生日歌播放中…听不到的话，把手机音量调大一点哦";
+    musicHint.hidden=false;
+    if(p && typeof p.catch==="function"){
+      p.catch(function(){
+        playing=false;
+        musicBtn.textContent="♪ 播放生日歌";
+        musicHint.textContent="没放出来，再点一次试试，记得把音量调大哦";
+        musicHint.hidden=false;
+      });
+    }
   });
+  /* 提前把音频备好，点击时立刻播放（微信要求在点击手势内播放） */
+  setTimeout(prepareSong,300);
+
+  /* 连点不放大：兜底拦截双击 */
+  document.addEventListener("dblclick",function(e){ e.preventDefault(); },{passive:false});
 
   /* ---------- flip cards ---------- */
   document.querySelectorAll(".flip").forEach(function(card){
