@@ -567,48 +567,159 @@
   });
 
   /* ---------- birthday song ----------
-     生成一段 WAV 音频用 <audio> 播放：微信内置浏览器和 iOS 上
-     WebAudio 经常被静音/拦截，媒体通道播放最稳。 */
+     现场渲染一段双声道 WAV 用 <audio> 播放：微信内置浏览器和 iOS 上
+     WebAudio 经常被静音/拦截，媒体通道播放最稳。
+     音色：钢琴式泛音（双弦微失谐、高泛音衰减更快）做主旋律，
+     高八度音乐盒微光点缀，低音 + 和弦琶音伴奏，再加一层混响，
+     每个音都自然延音重叠，像踩着踏板弹。 */
   var musicBtn=document.getElementById("musicBtn");
   var musicHint=document.getElementById("musicHint");
   var songAudio=null, playing=false;
-  var D4=293.66,E4=329.63,FS4=369.99,G4=392.00,A4=440.00,B4=493.88,C5=523.25,D5=587.33;
+  var RATE=44100, BEAT=.46;
+  /* 主旋律（MIDI 音高, 拍数），G 大调 */
   var SONG=[
-    [D4,.75],[D4,.25],[E4,1],[D4,1],[G4,1],[FS4,2],
-    [D4,.75],[D4,.25],[E4,1],[D4,1],[A4,1],[G4,2],
-    [D4,.75],[D4,.25],[D5,1],[B4,1],[G4,1],[FS4,1],[E4,2],
-    [C5,.75],[C5,.25],[B4,1],[G4,1],[A4,1],[G4,2.5]
+    [62,.75],[62,.25],[64,1],[62,1],[67,1],[66,2],
+    [62,.75],[62,.25],[64,1],[62,1],[69,1],[67,2],
+    [62,.75],[62,.25],[74,1],[71,1],[67,1],[66,1],[64,2],
+    [72,.75],[72,.25],[71,1],[67,1],[69,1],[67,3]
   ];
-  function buildSongUrl(){
-    var rate=22050, beat=.42, totalBeats=0, i, j;
-    for(i=0;i<SONG.length;i++) totalBeats+=SONG[i][1];
-    var total=Math.ceil((totalBeats*beat+.5)*rate);
-    var mix=new Float32Array(total);
-    var cursor=0;
-    for(i=0;i<SONG.length;i++){
-      var freq=SONG[i][0], dur=SONG[i][1]*beat;
-      var len=Math.floor(dur*rate);
-      for(j=0;j<len;j++){
-        var t=j/rate;
-        var env=Math.min(1,t/.02)*Math.exp(-1.15*t);
-        var v=.62*Math.sin(2*Math.PI*freq*t)
-             +.22*Math.sin(4*Math.PI*freq*t)
-             +.08*Math.sin(6*Math.PI*freq*t)
-             +.16*Math.sin(Math.PI*freq*t);
-        mix[cursor+j]+=v*env;
-      }
-      cursor+=len;
+  /* 和弦进行 [起始拍, 结束拍, 低音, 琶音三音]：G / D7 / C */
+  var CHORDS=[
+    [0,4,43,55,59,62],[4,6,50,54,57,60],
+    [6,9,43,55,59,62],[9,10,50,54,57,60],[10,12,43,55,59,62],
+    [12,16,43,55,59,62],[16,18,50,54,57,60],
+    [18,19,48,52,55,60],[19,21,43,55,59,62],[21,22,50,54,57,60],
+    [22,25,43,55,59,62]
+  ];
+  /* 正弦查表，渲染快很多 */
+  var SIN=new Float32Array(16384);
+  for(var si=0;si<16384;si++) SIN[si]=Math.sin(2*Math.PI*si/16384);
+  function sinAt(phase){
+    var x=(phase-Math.floor(phase))*16384, i=x|0, f=x-i;
+    return SIN[i]+(SIN[(i+1)&16383]-SIN[i])*f;
+  }
+  /* 每个音高只渲染一次，之后混音只是叠加 */
+  var noteCache={};
+  function renderNote(midi,kind){
+    var key=kind+midi;
+    if(noteCache[key]) return noteCache[key];
+    var freq=440*Math.pow(2,(midi-69)/12);
+    var ring=kind==="spark"?1.6:kind==="bass"?3.2:2.8;
+    var len=Math.floor(ring*RATE), buf=new Float32Array(len);
+    var ratios,amps,taus;
+    if(kind==="spark"){ /* 音乐盒：非谐泛音，亮而短 */
+      ratios=[1,3.01,6.24]; amps=[1,.32,.10]; taus=[.55,.20,.09];
+    } else if(kind==="arp"){
+      ratios=[1,2,3,4]; amps=[1,.38,.16,.06]; taus=[.85,.45,.26,.15];
+    } else { /* 钢琴：双弦微失谐 + 泛音列，高泛音先消失 */
+      var t0=kind==="bass"?1.5:1.05;
+      ratios=[1,1.0013,2,3,4,5];
+      amps=[1,.45,.42,.20,.09,.04];
+      taus=[t0,t0,t0*.55,t0*.34,t0*.22,t0*.15];
     }
-    var buf=new ArrayBuffer(44+total*2), dv=new DataView(buf);
-    function wstr(off,s){ for(var k=0;k<s.length;k++) dv.setUint8(off+k,s.charCodeAt(k)); }
-    wstr(0,"RIFF"); dv.setUint32(4,36+total*2,true); wstr(8,"WAVE");
-    wstr(12,"fmt "); dv.setUint32(16,16,true); dv.setUint16(20,1,true);
-    dv.setUint16(22,1,true); dv.setUint32(24,rate,true);
-    dv.setUint32(28,rate*2,true); dv.setUint16(32,2,true); dv.setUint16(34,16,true);
-    wstr(36,"data"); dv.setUint32(40,total*2,true);
+    for(var p=0;p<ratios.length;p++){
+      var pf=freq*ratios[p]*Math.sqrt(1+.00018*ratios[p]*ratios[p]);
+      var step=pf/RATE, decay=Math.exp(-1/(taus[p]*RATE));
+      var env=amps[p], phase=0;
+      for(var j=0;j<len;j++){
+        buf[j]+=env*sinAt(phase);
+        phase+=step; env*=decay;
+        if(env<.0004 && j>4000) break;
+      }
+    }
+    /* 柔和起音 + 尾部淡出，避免咔哒声 */
+    var atk=Math.floor(.004*RATE), fade=Math.floor(.09*RATE);
+    for(var a=0;a<atk;a++){ var g=a/atk; buf[a]*=g*g*(3-2*g); }
+    for(var f2=0;f2<fade;f2++) buf[len-1-f2]*=f2/fade;
+    noteCache[key]=buf;
+    return buf;
+  }
+  function addNote(L,R,startSec,midi,kind,vel,pan){
+    var buf=renderNote(midi,kind);
+    var start=Math.floor(startSec*RATE);
+    var gl=vel*Math.cos((pan+1)*Math.PI/4);
+    var gr=vel*Math.sin((pan+1)*Math.PI/4);
+    for(var j=0;j<buf.length && start+j<L.length;j++){
+      L[start+j]+=buf[j]*gl;
+      R[start+j]+=buf[j]*gr;
+    }
+  }
+  /* Schroeder 混响：4 路阻尼梳状 + 2 路全通，左右声道错开一点 */
+  function applyReverb(L,R){
+    var combs=[1557,1617,1491,1422], aps=[225,556];
+    function channel(x,offset){
+      var wet=new Float32Array(x.length), i, k;
+      for(k=0;k<combs.length;k++){
+        var d=combs[k]+offset, cbuf=new Float32Array(d), idx=0, lp=0;
+        for(i=0;i<x.length;i++){
+          var y=cbuf[idx];
+          lp+=.28*(y-lp);
+          cbuf[idx]=x[i]*.5+lp*.78;
+          wet[i]+=y*.25;
+          idx=(idx+1)%d;
+        }
+      }
+      for(k=0;k<aps.length;k++){
+        var d2=aps[k]+offset, abuf=new Float32Array(d2), ix=0;
+        for(i=0;i<x.length;i++){
+          var inp=wet[i], delayed=abuf[ix];
+          wet[i]=delayed-inp*.5;
+          abuf[ix]=inp+delayed*.5;
+          ix=(ix+1)%d2;
+        }
+      }
+      for(i=0;i<x.length;i++) x[i]+=wet[i]*.27;
+    }
+    channel(L,0); channel(R,23);
+  }
+  function buildSongUrl(){
+    var total=Math.ceil((25*BEAT+2.6)*RATE), i;
+    var L=new Float32Array(total), R=new Float32Array(total);
+    /* 主旋律 + 高八度音乐盒微光 */
+    var beat=0;
+    for(i=0;i<SONG.length;i++){
+      var m=SONG[i][0], d=SONG[i][1];
+      var vel=.46+(d>=2?.06:0)+(i===SONG.length-1?.04:0);
+      addNote(L,R,beat*BEAT,m,"piano",vel,0);
+      addNote(L,R,beat*BEAT,m+12,"spark",.09,.12);
+      beat+=d;
+    }
+    /* 伴奏：每段和弦一个低音，琶音左右交替轻轻流动 */
+    for(i=0;i<CHORDS.length;i++){
+      var ch=CHORDS[i];
+      addNote(L,R,ch[0]*BEAT,ch[2],"bass",.30,-.08);
+      var tones=[ch[3],ch[4],ch[5],ch[4]], stepIdx=0;
+      for(var b=ch[0];b<ch[1]-.001;b+=.5){
+        addNote(L,R,b*BEAT,tones[stepIdx%4],"arp",
+                stepIdx%2?.080:.108, stepIdx%2?.28:-.28);
+        stepIdx++;
+      }
+    }
+    /* 结尾上行小华彩 */
+    var fin=[67,71,74,79];
+    for(i=0;i<fin.length;i++)
+      addNote(L,R,(22.5+i*.5)*BEAT,fin[i],"spark",.12,-.2+i*.13);
+    applyReverb(L,R);
+    /* 母带：软限幅后归一化，音量饱满又不破音 */
+    var peak=0;
     for(i=0;i<total;i++){
-      var s=Math.max(-1,Math.min(1,mix[i]));
-      dv.setInt16(44+i*2, s<0 ? s*32768 : s*32767, true);
+      L[i]=Math.tanh(L[i]*1.15); R[i]=Math.tanh(R[i]*1.15);
+      var a=Math.max(Math.abs(L[i]),Math.abs(R[i]));
+      if(a>peak) peak=a;
+    }
+    var gain=.92/(peak||1);
+    var buf=new ArrayBuffer(44+total*4), dv=new DataView(buf);
+    function wstr(off,s){ for(var k=0;k<s.length;k++) dv.setUint8(off+k,s.charCodeAt(k)); }
+    wstr(0,"RIFF"); dv.setUint32(4,36+total*4,true); wstr(8,"WAVE");
+    wstr(12,"fmt "); dv.setUint32(16,16,true); dv.setUint16(20,1,true);
+    dv.setUint16(22,2,true); dv.setUint32(24,RATE,true);
+    dv.setUint32(28,RATE*4,true); dv.setUint16(32,4,true); dv.setUint16(34,16,true);
+    wstr(36,"data"); dv.setUint32(40,total*4,true);
+    for(i=0;i<total;i++){
+      var sl=Math.max(-1,Math.min(1,L[i]*gain));
+      var sr=Math.max(-1,Math.min(1,R[i]*gain));
+      dv.setInt16(44+i*4,   sl<0?sl*32768:sl*32767, true);
+      dv.setInt16(44+i*4+2, sr<0?sr*32768:sr*32767, true);
     }
     return URL.createObjectURL(new Blob([buf],{type:"audio/wav"}));
   }
@@ -648,8 +759,9 @@
       });
     }
   });
-  /* 提前把音频备好，点击时立刻播放（微信要求在点击手势内播放） */
-  setTimeout(prepareSong,300);
+  /* 空闲时提前把音频备好，点击时立刻播放（微信要求在点击手势内播放） */
+  if(window.requestIdleCallback) requestIdleCallback(prepareSong,{timeout:2500});
+  else setTimeout(prepareSong,600);
 
   /* 连点不放大：兜底拦截双击 */
   document.addEventListener("dblclick",function(e){ e.preventDefault(); },{passive:false});
